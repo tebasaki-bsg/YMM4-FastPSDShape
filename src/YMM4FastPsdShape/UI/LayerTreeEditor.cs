@@ -42,21 +42,26 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         var root = new DockPanel();
 
         // ---- プリセット ----
-        var presetRow = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+        // 広いときは1行に並べ、狭いときはボタンを下の行に回す（それでも入りきらないボタンは、さらに下の行に折り返す）
+        var presetRow = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+        presetRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        presetRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        presetRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        presetRow.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        presetRow.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var label = new TextBlock { Text = "プリセット", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
-        DockPanel.SetDock(label, Dock.Left);
         presetRow.Children.Add(label);
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+        var buttons = new WrapPanel();
         buttons.Children.Add(SmallButton("保存", "現在の状態に名前を付けて、プリセットとして保存します（同じPSDを使う図形で共通）", SavePreset));
         buttons.Children.Add(SmallButton("名前変更", "選んでいるプリセットの名前を変えます", RenamePreset));
         buttons.Children.Add(SmallButton("削除", "選んでいるプリセットを削除します", DeletePreset));
         buttons.Children.Add(SmallButton("取り込み", "高速PSD立ち絵、または YMM4 標準のPSD立ち絵のプリセットを取り込みます（取り込み元の設定は変更しません）。取り込み元は、開いた画面の「設定セット」で選びます", ImportPresets));
         buttons.Children.Add(SmallButton("リセット", "このアイテムで変更した内容をすべて取り消し、PSDの状態に戻します", ResetOverrides));
-        DockPanel.SetDock(buttons, Dock.Right);
+        Grid.SetColumn(buttons, 2);
         presetRow.Children.Add(buttons);
         _presetBox = new ComboBox
         {
-            MinWidth = 120,
+            MinWidth = 60,
             ItemTemplate = PresetTemplate(),
             ToolTip = "選ぶと、その内容がこのアイテムにコピーされます（その後も自由に変更できます）。\n名前の左の星をクリックすると、お気に入りとして一覧の上に並びます。",
         };
@@ -64,7 +69,18 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         // 一覧の中の星は、項目の選択より先に受け取る（選ばず・閉じずに、お気に入りだけ切り替える）
         _presetBox.PreviewMouseLeftButtonDown += OnPresetPreviewMouseDown;
         _presetBox.PreviewMouseLeftButtonUp += OnPresetPreviewMouseUp;
+        Grid.SetColumn(_presetBox, 1);
         presetRow.Children.Add(_presetBox);
+        presetRow.SizeChanged += (_, _) =>
+        {
+            var items = buttons.Children.OfType<Button>().ToList();
+            bool wide = presetRow.ActualWidth >= label.DesiredSize.Width + PresetBoxMinWidth + items.Sum(b => b.DesiredSize.Width);
+            foreach (var b in items) b.Margin = new Thickness(4, wide ? 0 : 4, 0, 0);
+            Grid.SetRow(buttons, wide ? 0 : 1);
+            Grid.SetColumn(buttons, wide ? 2 : 0);
+            Grid.SetColumnSpan(buttons, wide ? 1 : 3);
+            buttons.HorizontalAlignment = wide ? HorizontalAlignment.Stretch : HorizontalAlignment.Right;
+        };
         DockPanel.SetDock(presetRow, Dock.Top);
         root.Children.Add(presetRow);
 
@@ -86,6 +102,14 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         _tree.PreviewMouseWheel += (_, _) => _preview.Hide();
         _tree.PreviewMouseDown += (_, _) => _preview.Hide();
         _tree.PreviewMouseDown += OnTreeMiddleDown; // 中クリックで「それ1つだけ」（v0.1.4）
+        _tree.PreviewMouseWheel += OnTreeShiftWheel;
+        _tree.PreviewMouseRightButtonDown += (_, _) => _rightWheelUsed = false;
+        _tree.ContextMenuOpening += (_, e) =>
+        {
+            if (!_rightWheelUsed || e.CursorLeft < 0) return;
+            _rightWheelUsed = false;
+            e.Handled = true;
+        };
 
         Content = root;
         // 注意: Unloaded では接続を切らない（高速PSD立ち絵で確認済みの落とし穴）。
@@ -351,6 +375,31 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         });
     }
 
+    /// <summary>右ボタン＋ホイールを使ったか（ボタンを離したときに、設定欄の右クリックメニューを出さない）</summary>
+    bool _rightWheelUsed;
+
+    /// <summary>Ctrl・Shift・右ボタンのどれか＋ホイール：同じフォルダの表示中の要素を、まとめて1つ上・下にずらす（YMM4 標準の PSD と同じ操作）</summary>
+    void OnTreeShiftWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
+    {
+        bool right = e.RightButton == System.Windows.Input.MouseButtonState.Pressed;
+        var shiftKeys = System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Shift;
+        if (e.Delta == 0 || (!right && (System.Windows.Input.Keyboard.Modifiers & shiftKeys) == 0)) return;
+        var vm = FindNode(e.OriginalSource as DependencyObject);
+        if (vm == null || _entry == null || _owner == null) return;
+        e.Handled = true;
+        if (right) _rightWheelUsed = true;
+        Safe("表示中の要素をずらす", () =>
+        {
+            var flipped = FlipCounterparts;
+            if (flipped.Contains(vm.Layer.Index) || HasFlipAncestor(vm.Layer, flipped)) return; // 反転用は操作できない
+            var overrides = _owner.GetOverrides();
+            var rules = Rules;
+            var state = StateResolver.Resolve(new StateInput { Psd = _entry.Psd, Rules = rules, Overrides = [overrides] });
+            var next = OverridesEditor.Shift(overrides, _entry.Psd, vm.Layer, e.Delta > 0, rules, [], flipped, state.Visible);
+            if (next != null) Commit(next);
+        });
+    }
+
     static LayerNodeViewModel? FindNode(DependencyObject? d)
     {
         while (d != null && d is not TreeViewItem) d = d is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d);
@@ -496,6 +545,9 @@ internal sealed class LayerTreeEditor : UserControl, IPropertyEditorControl
         style.Setters.Add(new Setter(PaddingProperty, new Thickness(PresetStarLeft, pad.Top + PresetItemExtraHeight / 2, pad.Right, pad.Bottom + PresetItemExtraHeight / 2)));
         _presetBox.ItemContainerStyle = style;
     }
+
+    /// <summary>プリセット行を1行に並べるときに、プルダウンに残す最小の幅</summary>
+    const double PresetBoxMinWidth = 150;
 
     /// <summary>項目の左端から星の枠まで（動く立ち絵の画面〔拡大率125%〕で、項目の左端から星の見える端まで 6px）</summary>
     const double PresetStarLeft = 4.5;
